@@ -98,7 +98,7 @@ static double ping(int fd, int is_raw, uint16_t id, uint16_t seq,
 
     /* The kernel fills in the checksum, and the id on ping sockets. */
     req.hdr.icmp6_type = ICMP6_ECHO_REQUEST;
-    req.hdr.icmp6_id = htons(id);
+    req.hdr.icmp6_id = htons(26);
     req.hdr.icmp6_seq = htons(seq);
     memcpy(req.data, data, len);
 
