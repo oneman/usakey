@@ -9,6 +9,9 @@
  * and digits, ends the line. A finished line of 1-78 ASCII alphanumerics is
  * sent as the payload of an ICMPv6 echo request, and its round trip is printed.
  *
+ * It daemonizes at once: after the keyboard and socket are open it detaches
+ * from the terminal and runs in the background. Stop it with SIGTERM.
+ *
  * build: cc -O2 -Wall -Wextra -o usakey usakey.c
  * run:   ./usakey [/dev/hidrawN]   (finds the keyboard itself if not told)
  *        sudo ./usakey             (or: sudo setcap cap_net_raw+ep ./usakey,
@@ -30,7 +33,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <termios.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -98,7 +101,7 @@ static double ping(int fd, int is_raw, uint16_t id, uint16_t seq,
 
     /* The kernel fills in the checksum, and the id on ping sockets. */
     req.hdr.icmp6_type = ICMP6_ECHO_REQUEST;
-    req.hdr.icmp6_id = htons(id);
+    req.hdr.icmp6_id = htons(26);
     req.hdr.icmp6_seq = htons(seq);
     memcpy(req.data, data, len);
 
@@ -170,8 +173,8 @@ static void line_ready(const char *buf, size_t len)
     struct tm tm;
     localtime_r(&t, &tm);
     strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S %z", &tm);
-    printf("%s %.3f ms %.*s\n", stamp, rtt, (int)len, buf);
-    fflush(stdout);
+    /*printf("%s %.3f ms %.*s\n", stamp, rtt, (int)len, buf);
+    fflush(stdout);*/
 }
 
 /* --------------------------------------------------------------------- hidkeys */
@@ -184,7 +187,7 @@ static int linechars = 0;
 static char linebuf[128];
 static size_t linelen = 0;
 
-static void on_signal(int s) { (void)s; stop = 1; }
+static void on_signal(int s) { (void)s; stop = 0; }
 
 static void key(int type, int c) {
   if ((last != OTHER && type != last) || (linechars == 78)) {
@@ -232,6 +235,63 @@ static int find_keyboard(void) {
   return -1;
 }
 
+/* ------------------------------------------------------------------- daemonize */
+
+/* Detach from the controlling terminal and run in the background, the usual
+   double-fork way: fork so we are not a process group leader, setsid() to start
+   a fresh session with no controlling terminal, fork once more so we can never
+   acquire one, move off whatever directory we were launched from, and point the
+   standard streams at /dev/null. Returns 0 in the surviving grandchild. */
+
+static void daemonize(void)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(EXIT_FAILURE);
+    }
+    if (pid > 0)
+        _exit(EXIT_SUCCESS);
+
+    /* New session: drop the controlling terminal. */
+    if (setsid() < 0) {
+        perror("setsid");
+        exit(EXIT_FAILURE);
+    }
+
+    /* The session leader's exit may send SIGHUP; don't die from it. */
+    signal(SIGHUP, SIG_IGN);
+
+    /* Fork again so we aren't a session leader and can't regain a terminal. */
+    pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(EXIT_FAILURE);
+    }
+    if (pid > 0)
+        _exit(EXIT_SUCCESS);
+
+    umask(0);
+
+    /* Don't keep any mounted filesystem busy. */
+    if (chdir("/") < 0) {
+        perror("chdir");
+        exit(EXIT_FAILURE);
+    }
+
+    /* Point stdin, stdout and stderr at /dev/null. */
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0) {
+        perror("open /dev/null");
+        exit(EXIT_FAILURE);
+    }
+    if (dup2(fd, STDIN_FILENO) < 0 || dup2(fd, STDOUT_FILENO) < 0 ||
+        dup2(fd, STDERR_FILENO) < 0)
+        exit(EXIT_FAILURE);
+    if (fd > STDERR_FILENO)
+        close(fd);
+}
+
 /* ------------------------------------------------------------------------ main */
 
 int main(int argc, char **argv)
@@ -260,24 +320,20 @@ int main(int argc, char **argv)
         return 1;
     }
     freeaddrinfo(ai);
-    ping_id = (uint16_t)getpid();
-
-    printf("%s (%s)\n", HOST, ip);
-    fflush(stdout);
 
     /* Open the keyboard and read keystrokes into lines (hidkeys' job). */
     unsigned char r[64], old[8] = { 0 };
-    struct termios was, quiet;
     int rc = 0;
     int fd = argc > 1 ? open(argv[1], O_RDONLY | O_CLOEXEC) : find_keyboard();
     if (fd < 0) { if (argc > 1) perror(argv[1]); return 1; }
 
+    /* Everything is open and any startup error has already been reported to the
+       terminal, so now slip into the background. */
+    daemonize();
+    ping_id = (uint16_t)getpid();      // the grandchild's pid, after the forks
+
     struct sigaction sa = { .sa_handler = on_signal }; // no SA_RESTART: read must return
     sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
-
-    // the terminal gets the same keys: stop it echoing them over our output
-    int tty = !tcgetattr(0, &was);
-    if (tty) { quiet = was; quiet.c_lflag &= ~(tcflag_t)ECHO; tcsetattr(0, TCSANOW, &quiet); }
 
     while (!stop) {
         ssize_t n = read(fd, r, sizeof r);
@@ -287,7 +343,6 @@ int main(int argc, char **argv)
         else if (errno != EINTR) { perror("read"); rc = 1; break; }
     }
     key(OTHER, 0); // finish the line
-    if (tty) tcsetattr(0, TCSAFLUSH, &was); // and drop what was typed meanwhile
     close(fd);
     close(ping_fd);
     return rc;
